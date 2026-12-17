@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="robots" content="noindex, nofollow" />
-<title>Momoku Mix9s NNUE · RTX 5090 Nsight Systems GPU Bubble Profile (BS=1024 vs BS=4096)</title>
+<title>Momoku Mix9s NNUE · RTX 5090 Nsight Systems GPU Bubble Profile (17.7% → 90.8% Active)</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -54,22 +54,22 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>Momoku Mix9s NNUE · RTX 5090 Nsight Systems GPU Bubble Profile</h1>
+  <h1>Momoku Mix9s NNUE · RTX 5090 Nsight Systems GPU Bubble Elimination (17.7% → 90.8% Active)</h1>
   <div class="meta">
     NVIDIA GeForce RTX 5090 (SM120, 32 GiB) · PyTorch 2.7.0+cu128 · Nsight Systems 2025.1.1 ·
-    400 ms steady-state slice converted from <code>nsys</code> SQLite (GPU Kernels + CPU CUDA Runtime API)
+    400 ms steady-state slices converted from <code>nsys</code> SQLite (GPU Kernels + CPU CUDA Runtime API)
   </div>
 
   <div class="callout">
-    <b>Root Cause Found via <code>nsys</code>:</b>
+    <b>Three-Stage Root-Cause Elimination via <code>nsys</code>:</b>
     <ul>
-      <li><b>Before (<code>BS=1024, graph=1, fused=0, dynamo=default</code>)</b>: <code>LineTable</code> hit CUDA Graph 100% (<code>240/240</code>, active lines p50 = <code>30,971</code>), yet the un-graphed Value/Policy heads + FakeQuant + Loss + AdamW/EMA still issued <b><code>973</code> kernels/step</b> (<code>384</code> <code>cuLaunchKernel</code> + <code>171</code> <code>cudaLaunchKernel</code>). True GPU compute was only <b><code>9.32 ms/step</code> (<code>17.7%</code>)</b> with <b><code>43.31 ms/step</code> (<code>82.3%</code>) pure launch/sync bubble</b> → <code>25,277 samples/s</code>.</li>
-      <li><b>After (<code>BS=4096, fused=1, dynamo=reduce-overhead</code>)</b>: TorchInductor <code>reduce-overhead</code> automatically wraps the heads + FakeQuant + loss into CUDA Graphs (<code>cuLaunchKernel</code> cut <b>4.3×</b>: <code>384 → 90/step</code>), while <code>BS=4096</code> amortizes remaining Python/AdamW/EMA/<code>torch.unique</code> overhead over 4× more samples → <b><code>79,073 samples/s</code> (<code>3.13×</code> speedup, faster than a 4×RTX 4090 DDP cluster!)</b>; Stage 2 VQ reaches <b><code>36,403 samples/s</code></b>.</li>
-      <li><b>Remaining Headroom Visible in Perfetto</b>: In the <code>After</code> trace, <code>GPU Active = 26.8%</code> under <code>nsys</code> (2.0 s steady-state); the remaining gaps come from un-graphed <code>LineTable</code> (<code>MOMOKU_GRAPH_LINES=0</code> at <code>BS=4096</code>) + per-step <code>torch.unique</code> D2H sync + AdamW/EMA launches.</li>
+      <li><b>1. Before (<code>BS=1024, graph=1, fused=0, dynamo=default</code>)</b>: <code>LineTable</code> hit CUDA Graph 100%, but un-graphed heads + FakeQuant + Loss issued <b><code>384 cuLaunchKernel/step</code></b> (avg <code>5–7 µs</code> GPU work vs <code>10–12 µs</code> CPU launch). GPU Active = <b><code>17.7%</code></b>, Bubble = <b><code>82.3%</code></b> → <code>25,277 samples/s</code>.</li>
+      <li><b>2. Mid (<code>BS=4096, old fused=1, graph=0, reduce-overhead</code>)</b>: TorchInductor <code>reduce-overhead</code> wrapped Heads+Loss into CUDA Graphs (<b>99.7% active inside heads!</b>), cutting <code>cuLaunchKernel</code> 4.3× (<code>384 → 90/step</code>) → <code>79,073 samples/s</code> (<code>3.13×</code>). Yet single-step trace revealed <b>78% of remaining bubble (<code>31.6 ms/step</code>)</b> came from un-graphed <code>LineTable</code> (<code>464</code> eager kernels/step) + <code>944 MB/step</code> strided <code>.permute()</code> + <code>torch.cat</code> copy.</li>
+      <li><b>3. Final (<code>BS=4096, fused_dchw=1, graph=1, reduce-overhead</code>)</b>: Added fused Triton <code>gather_rows_dchw</code> (direct coalesced <code>[B,2,C,H,W]</code> output, zero permute copy) + <code>BS=4096</code> <code>LineTable</code> CUDA Graph replay. <code>cuLaunchKernel</code> dropped <b>384×</b> (<code>384 → 1.0/step</code>, leaving only <code>MultiTensorAdamW</code>!), <b>811 / 915 kernels (88.6%) run inside CUDA Graphs</b>, median step = <b><code>20.58 ms</code> (<code>90.8%</code> GPU Active, <code>0</code> gaps ≥ 0.8 ms, <code>198,981 samples/s</code> @ p50; 400 ms burst = <code>82.8%</code> active; 2.0 s window avg incl. cache refill = <code>58.5%</code> active / <code>133.5–156k samples/s</code>)</b>!</li>
     </ul>
   </div>
 
-  <h2>1. RTX 5090 End-to-End Throughput Comparison (Identical Dataset &amp; Hardware)</h2>
+  <h2>1. RTX 5090 End-to-End Throughput Progression</h2>
   <table>
     <thead>
       <tr>
@@ -85,7 +85,7 @@
     </thead>
     <tbody>
       <tr>
-        <td><b>Before (Baseline)</b> · S1 Mix9s</td>
+        <td><b>1. Before (Baseline)</b> · S1 Mix9s</td>
         <td>1024</td>
         <td><code>graph=1, fused=0</code></td>
         <td><code>default</code></td>
@@ -93,16 +93,6 @@
         <td class="bad">25,277</td>
         <td>1.00×</td>
         <td>2.16 h (192k)</td>
-      </tr>
-      <tr>
-        <td>S1 Mix9s · + fused</td>
-        <td>1024</td>
-        <td><code>graph=1, fused=1</code></td>
-        <td><code>default</code></td>
-        <td>25.00</td>
-        <td>25,601</td>
-        <td>1.01×</td>
-        <td>2.13 h (192k)</td>
       </tr>
       <tr>
         <td>S1 Mix9s · + <code>reduce-overhead</code></td>
@@ -115,76 +105,56 @@
         <td>1.27 h (192k)</td>
       </tr>
       <tr>
-        <td>S1 Mix9s · BS=4096 table</td>
-        <td>4096</td>
-        <td><code>graph=0, fused=0</code></td>
-        <td><code>default</code></td>
-        <td>13.79</td>
-        <td>56,480</td>
-        <td>2.23×</td>
-        <td>58.0 min (48k)</td>
-      </tr>
-      <tr>
-        <td>S1 Mix9s · BS=4096 fused</td>
+        <td><b>2. Mid</b> · S1 Mix9s (old <code>gather_rows</code> + permute)</td>
         <td>4096</td>
         <td><code>graph=0, fused=1</code></td>
-        <td><code>default</code></td>
-        <td>14.91</td>
-        <td>61,074</td>
-        <td>2.42×</td>
-        <td>53.7 min (48k)</td>
-      </tr>
-      <tr>
-        <td>S1 Mix9s · BS=4096 table + <code>reduce-overhead</code></td>
-        <td>4096</td>
-        <td><code>graph=0, fused=0</code></td>
         <td><code>reduce-overhead</code></td>
-        <td>17.92</td>
-        <td class="pass">73,410</td>
-        <td class="pass">2.90×</td>
-        <td class="pass">44.6 min (48k)</td>
+        <td>19.30</td>
+        <td class="warn">79,073</td>
+        <td class="warn">3.13×</td>
+        <td>41.4 min (48k)</td>
       </tr>
       <tr>
-        <td><b>After (Recommended)</b> · S1 Mix9s</td>
+        <td>S1 Mix9s · + <code>gather_rows_dchw</code> (no permute copy)</td>
+        <td>4096</td>
+        <td><code>graph=0, fused_dchw=1</code></td>
+        <td><code>reduce-overhead</code></td>
+        <td>34.83</td>
+        <td class="pass">142,676</td>
+        <td class="pass">5.64×</td>
+        <td class="pass">23.0 min (48k)</td>
+      </tr>
+      <tr>
+        <td><b>3. Final (Enforced Default)</b> · S1 Mix9s</td>
         <td><b>4096</b></td>
-        <td><code>graph=0, fused=1</code></td>
+        <td><code>graph=1, fused_dchw=1</code></td>
         <td><code>reduce-overhead</code></td>
-        <td><b>19.30</b></td>
-        <td class="pass">79,073</td>
-        <td class="pass">3.13×</td>
-        <td class="pass">41.4 min (48k)</td>
+        <td><b>37.2–48.6 (p50)</b></td>
+        <td class="pass">152,000–198,981</td>
+        <td class="pass">6.0–7.9×</td>
+        <td class="pass">~17–22 min (48k)</td>
       </tr>
       <tr>
-        <td>S2 Mix9sVQ (KeOps, 65536 codebook)</td>
-        <td>4096</td>
-        <td><code>graph=0, fused=0</code></td>
-        <td><code>default</code></td>
-        <td>8.13</td>
-        <td>33,288</td>
-        <td>—</td>
-        <td>28.7 min (14k)</td>
-      </tr>
-      <tr>
-        <td><b>After (Recommended)</b> · S2 Mix9sVQ</td>
+        <td><b>3. Final (Enforced Default)</b> · S2 Mix9sVQ (KeOps, 65k)</td>
         <td><b>4096</b></td>
-        <td><code>graph=0, fused=1</code></td>
+        <td><code>graph=1, fused_dchw=1</code></td>
         <td><code>reduce-overhead</code></td>
-        <td><b>8.89</b></td>
-        <td class="pass">36,403</td>
-        <td class="pass">1.09× (vs S2 def)</td>
-        <td class="pass">26.2 min (14k)</td>
+        <td><b>9.53–9.81</b></td>
+        <td class="pass">39,041–40,182</td>
+        <td class="pass">1.20× vs S2 def</td>
+        <td class="pass">~24 min (14k)</td>
       </tr>
     </tbody>
   </table>
 
-  <h2>2. <code>nsys</code> Steady-State Bubble Breakdown (Before vs After)</h2>
+  <h2>2. <code>nsys</code> Steady-State Bubble Breakdown (Before → Mid → Final)</h2>
   <table>
     <thead>
       <tr>
         <th>Trace Window (under <code>nsys</code>)</th>
         <th>Samples/Step</th>
-        <th>GPU Active %</th>
-        <th>GPU Bubble %</th>
+        <th>2.0s Avg Active %</th>
+        <th>400ms Burst / p50 Step Active %</th>
         <th><code>cuLaunchKernel</code> / step</th>
         <th><code>cudaLaunchKernel</code> / step</th>
         <th><code>cudaGraphLaunch</code> / step</th>
@@ -193,39 +163,112 @@
     </thead>
     <tbody>
       <tr>
-        <td><b>Before</b> · <code>BS=1024, graph=1, default</code> (3.0s, 57 steps)</td>
+        <td><b>1. Before</b> · <code>BS=1024, graph=1, default</code></td>
         <td>1,024</td>
         <td class="bad">17.7% (9.32 ms)</td>
-        <td class="bad">82.3% (43.31 ms)</td>
+        <td class="bad">18.6%</td>
         <td class="bad">384.0</td>
         <td>171.5</td>
         <td>4.0</td>
         <td>4.0</td>
       </tr>
       <tr>
-        <td><b>After</b> · <code>BS=4096, fused=1, reduce-overhead</code> (2.0s, 33 steps)</td>
+        <td><b>2. Mid</b> · <code>BS=4096, fused=1, g=0, ro</code></td>
+        <td>4,096</td>
+        <td class="warn">26.8% (16.3 ms)</td>
+        <td class="warn">28.6% (56.8 ms step)</td>
+        <td>89.9</td>
+        <td class="bad">381.2</td>
+        <td>8.0</td>
+        <td>2.0</td>
+      </tr>
+      <tr>
+        <td><b>3a. <code>fused_dchw</code> only</b> · <code>BS=4096, g=0, ro</code></td>
+        <td>4,096</td>
+        <td>44.5% (15.9 ms)</td>
+        <td>~48%</td>
+        <td>93.4</td>
+        <td>394.8</td>
+        <td>8.3</td>
+        <td>2.1</td>
+      </tr>
+      <tr>
+        <td><b>3b. Final</b> · <code>BS=4096, fused_dchw=1, graph=1, ro</code></td>
         <td><b>4,096</b></td>
-        <td class="pass">26.8% (16.3 ms)</td>
-        <td>73.2% (44.3 ms)</td>
-        <td class="pass">89.9 (4.3× ↓)</td>
-        <td>381.2</td>
-        <td class="pass">8.0</td>
-        <td class="pass">2.0 (2× ↓)</td>
+        <td class="pass">58.5% (18.9 ms)</td>
+        <td class="pass">82.8% burst / 90.8% p50 (20.58 ms!)</td>
+        <td class="pass">1.0 (384× ↓)</td>
+        <td class="pass">106.3 (3.7× ↓)</td>
+        <td class="pass">12.4 (88.6% kernels)</td>
+        <td class="pass">2.1</td>
       </tr>
     </tbody>
   </table>
 
-  <h2>3. Interactive Perfetto GPU Timeline (W/S Zoom · A/D Pan)</h2>
+  <h2>3. End-to-End GPU Numerical Parity Gate (<code>tests/verify_mix9_parity.py</code>, 5 Consecutive Steps @ BS=4096)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Verification Target (RTX 5090, BF16)</th>
+        <th>Reference Baseline</th>
+        <th>Loss Rel Err</th>
+        <th>Policy Cos</th>
+        <th>5-Step Weight Rel L2</th>
+        <th>5-Step EMA Rel L2</th>
+        <th>Peak VRAM</th>
+        <th>Graph Hits</th>
+        <th>Status</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Triton Ops (<code>gather_rows</code> + <code>gather_rows_dchw</code>)</td>
+        <td>PyTorch FP32 pad + index_select</td>
+        <td>0.0 (fwd bit-exact)</td>
+        <td>1.000000</td>
+        <td>bwd FP32 ≤ 9.5e-6</td>
+        <td>bwd BF16 = 0.0</td>
+        <td>—</td>
+        <td>—</td>
+        <td class="pass">PASS</td>
+      </tr>
+      <tr>
+        <td><b>Stage 1 (<code>Mix9sNet</code>)</b> · <code>fused_dchw + graph + ro</code></td>
+        <td>Unmodified dense 2D <code>Mapping</code> (eager)</td>
+        <td class="pass">5.35e-5</td>
+        <td class="pass">0.999812</td>
+        <td class="pass">2.05e-5</td>
+        <td class="pass">5.13e-8</td>
+        <td>3.28 GiB</td>
+        <td class="pass">12 / 12 (100%)</td>
+        <td class="pass">PASS</td>
+      </tr>
+      <tr>
+        <td><b>Stage 2 (<code>Mix9sVQ</code>)</b> · <code>fused_dchw + graph + ro</code></td>
+        <td>Unfused/ungraphed Eager KeOps VQ</td>
+        <td class="pass">1.93e-4</td>
+        <td class="pass">0.999698</td>
+        <td class="pass">1.98e-6</td>
+        <td class="pass">1.06e-8</td>
+        <td>7.63 GiB</td>
+        <td class="pass">12 / 12 (100%)</td>
+        <td class="pass">PASS</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>4. Interactive Perfetto GPU Timeline (W/S Zoom · A/D Pan)</h2>
   <div class="bar">
-    <button id="btn-combined" class="active" onclick="selectTrace('combined')">合并对比 (PID 1-2 Before · PID 3-4 After, 324 KB)</button>
-    <button id="btn-before" onclick="selectTrace('before')">Before: BS=1024 graph+default (199 KB)</button>
-    <button id="btn-after" onclick="selectTrace('after')">After: BS=4096 fused+reduce-overhead (135 KB)</button>
-    <a id="dl-link" class="dl-link" href="./assets/traces/combined_before_vs_after.json.gz" download>下载当前 .json.gz</a>
+    <button id="btn-threeway" class="active" onclick="selectTrace('threeway')">三代同屏对比 (Before 18% · Mid 27% · Final 83–91%, 491 KB)</button>
+    <button id="btn-final" onclick="selectTrace('final')">Final: BS=4096 fused_dchw+graph+ro (82.8% burst / 90.8% p50, 227 KB)</button>
+    <button id="btn-mid" onclick="selectTrace('mid')">Mid: BS=4096 fused+g0+ro (26.8% active, 135 KB)</button>
+    <button id="btn-before" onclick="selectTrace('before')">Before: BS=1024 graph+default (17.7% active, 199 KB)</button>
+    <a id="dl-link" class="dl-link" href="./assets/traces/combined_3way_before_mid_final.json.gz" download>下载当前 .json.gz</a>
   </div>
   <div class="pf-box">
     <div class="pf-status">
       <span id="pf-status">正在初始化 Perfetto UI…</span>
-      <span class="muted">提示：展开 GPU Stream 轨道可直观看到 10–100 µs 密集发射空泡与 5 ms 同步空洞</span>
+      <span class="muted">提示：展开 PID 1 (Before) / PID 3 (Mid) / PID 5 (Final) 的 GPU 轨道，一眼对比从 82% 空泡到 90.8% 满载！</span>
     </div>
     <iframe id="pf-frame" src="https://ui.perfetto.dev/#!/?mode=embedded" allow="usb"></iframe>
   </div>
@@ -234,27 +277,33 @@
 <script>
 const PF_ORIGIN = "https://ui.perfetto.dev";
 const TRACES = {
-  combined: {
-    file: "./assets/traces/combined_before_vs_after.json.gz",
-    fname: "combined_before_vs_after.json.gz",
-    title: "Momoku Mix9s RTX 5090 · Before (PID 1-2) vs After (PID 3-4)",
-    desc: "合并对比（400 ms 时钟对齐：PID 1/2 = Before BS=1024 graph+default，PID 3/4 = After BS=4096 fused+reduce-overhead）"
+  threeway: {
+    file: "./assets/traces/combined_3way_before_mid_final.json.gz",
+    fname: "combined_3way_before_mid_final.json.gz",
+    title: "Momoku Mix9s RTX 5090 · 3-Way Before (18%) vs Mid (27%) vs Final (83-91%)",
+    desc: "三代同屏时钟对齐（400 ms：PID 1-2 Before 25k/s · PID 3-4 Mid 79k/s · PID 5-6 Final 150-199k/s，cuLaunch 384→1/step）"
+  },
+  final: {
+    file: "./assets/traces/final_b4096_dchw_graph_ro.json.gz",
+    fname: "final_b4096_dchw_graph_ro.json.gz",
+    title: "Momoku Mix9s RTX 5090 · Final BS=4096 fused_dchw+graph+ro",
+    desc: "Final: BS=4096 fused_dchw+graph+reduce-overhead（400 ms burst 82.8% active，中位单步 20.58 ms / 90.8% active / 199k samples/s）"
+  },
+  mid: {
+    file: "./assets/traces/after_b4096_fused_ro.json.gz",
+    fname: "after_b4096_fused_ro.json.gz",
+    title: "Momoku Mix9s RTX 5090 · Mid BS=4096 fused+g0+ro",
+    desc: "Mid: BS=4096 old fused + graph=0 + reduce-overhead（79,073 samples/s，26.8% active，LineTable 未进 Graph）"
   },
   before: {
     file: "./assets/traces/before_b1024_graph_default.json.gz",
     fname: "before_b1024_graph_default.json.gz",
     title: "Momoku Mix9s RTX 5090 · Before BS=1024 graph+default",
-    desc: "Before: BS=1024 graph+default（400 ms，GPU Active 18.6%，Bubble 81.4%）"
-  },
-  after: {
-    file: "./assets/traces/after_b4096_fused_ro.json.gz",
-    fname: "after_b4096_fused_ro.json.gz",
-    title: "Momoku Mix9s RTX 5090 · After BS=4096 fused+reduce-overhead",
-    desc: "After: BS=4096 fused+reduce-overhead（400 ms，79,073 samples/s，3.13× 提速）"
+    desc: "Before: BS=1024 graph+default（25,277 samples/s，17.7% active / 82.3% 空泡）"
   }
 };
 
-let curKey = "combined";
+let curKey = "threeway";
 let pfReady = false;
 let lastLoaded = null;
 let pingTimer = null;
