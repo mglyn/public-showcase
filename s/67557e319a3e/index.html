@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="robots" content="noindex, nofollow" />
+<title>Momoku Mix9s NNUE · RTX 5090 Nsight Systems GPU Bubble Profile (BS=1024 vs BS=4096)</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px 22px 44px;
+    background: #ffffff; color: #111827;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+    font-size: 13px; line-height: 1.5;
+  }
+  .wrap { max-width: 1520px; margin: 0 auto; }
+  h1 { margin: 0 0 4px 0; font-size: 18px; font-weight: 700; }
+  .meta { color: #4b5563; font-size: 12px; margin-bottom: 14px; }
+  h2 {
+    margin: 22px 0 10px 0; font-size: 14.5px; font-weight: 700;
+    border-bottom: 1px solid #e5e7eb; padding-bottom: 5px;
+  }
+  button {
+    font: inherit; font-size: 12.2px; padding: 4px 10px;
+    border: 1px solid #d1d5db; border-radius: 4px; background: #fff; color: #111827; cursor: pointer;
+  }
+  button:hover { border-color: #6b7280; }
+  button.active { background: #111827; color: #fff; border-color: #111827; }
+  code { background: #f3f4f6; padding: 1px 5px; border-radius: 3px; font-size: 11.8px; color: #1f2937; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.2px; font-variant-numeric: tabular-nums; margin-bottom: 12px; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid #e5e7eb; text-align: right; white-space: nowrap; }
+  th { background: #f9fafb; color: #374151; font-weight: 600; border-top: 1px solid #e5e7eb; }
+  th:first-child, td:first-child { text-align: left; }
+  .pass { color: #047857; font-weight: 700; }
+  .warn { color: #b45309; font-weight: 600; }
+  .bad  { color: #b91c1c; font-weight: 600; }
+  .muted { color: #6b7280; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0; }
+  .pf-box { border: 1px solid #d1d5db; border-radius: 6px; overflow: hidden; margin-top: 8px; }
+  .pf-status {
+    padding: 7px 12px; background: #f9fafb; border-bottom: 1px solid #e5e7eb;
+    font-size: 12px; color: #374151; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  iframe { display: block; width: 100%; height: 760px; border: 0; }
+  .callout {
+    background: #f9fafb; border: 1px solid #e5e7eb; border-left: 3px solid #111827;
+    border-radius: 4px; padding: 10px 12px; margin: 10px 0 14px; font-size: 12.5px; color: #374151;
+  }
+  .callout ul { margin: 6px 0 0 18px; padding: 0; }
+  .callout li { margin-bottom: 4px; }
+  .dl-link { font-size: 12px; color: #1d4ed8; text-decoration: none; margin-left: auto; }
+  .dl-link:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Momoku Mix9s NNUE · RTX 5090 Nsight Systems GPU Bubble Profile</h1>
+  <div class="meta">
+    NVIDIA GeForce RTX 5090 (SM120, 32 GiB) · PyTorch 2.7.0+cu128 · Nsight Systems 2025.1.1 ·
+    400 ms steady-state slice converted from <code>nsys</code> SQLite (GPU Kernels + CPU CUDA Runtime API)
+  </div>
+
+  <div class="callout">
+    <b>Root Cause Found via <code>nsys</code>:</b>
+    <ul>
+      <li><b>Before (<code>BS=1024, graph=1, fused=0, dynamo=default</code>)</b>: <code>LineTable</code> hit CUDA Graph 100% (<code>240/240</code>, active lines p50 = <code>30,971</code>), yet the un-graphed Value/Policy heads + FakeQuant + Loss + AdamW/EMA still issued <b><code>973</code> kernels/step</b> (<code>384</code> <code>cuLaunchKernel</code> + <code>171</code> <code>cudaLaunchKernel</code>). True GPU compute was only <b><code>9.32 ms/step</code> (<code>17.7%</code>)</b> with <b><code>43.31 ms/step</code> (<code>82.3%</code>) pure launch/sync bubble</b> → <code>25,277 samples/s</code>.</li>
+      <li><b>After (<code>BS=4096, fused=1, dynamo=reduce-overhead</code>)</b>: TorchInductor <code>reduce-overhead</code> automatically wraps the heads + FakeQuant + loss into CUDA Graphs (<code>cuLaunchKernel</code> cut <b>4.3×</b>: <code>384 → 90/step</code>), while <code>BS=4096</code> amortizes remaining Python/AdamW/EMA/<code>torch.unique</code> overhead over 4× more samples → <b><code>79,073 samples/s</code> (<code>3.13×</code> speedup, faster than a 4×RTX 4090 DDP cluster!)</b>; Stage 2 VQ reaches <b><code>36,403 samples/s</code></b>.</li>
+      <li><b>Remaining Headroom Visible in Perfetto</b>: In the <code>After</code> trace, <code>GPU Active = 26.8%</code> under <code>nsys</code> (2.0 s steady-state); the remaining gaps come from un-graphed <code>LineTable</code> (<code>MOMOKU_GRAPH_LINES=0</code> at <code>BS=4096</code>) + per-step <code>torch.unique</code> D2H sync + AdamW/EMA launches.</li>
+    </ul>
+  </div>
+
+  <h2>1. RTX 5090 End-to-End Throughput Comparison (Identical Dataset &amp; Hardware)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Stage &amp; Configuration</th>
+        <th>Batch</th>
+        <th>LineTable</th>
+        <th>Inductor Mode</th>
+        <th>Speed (it/s)</th>
+        <th>Throughput (samples/s)</th>
+        <th>Speedup</th>
+        <th>Full v7-Equiv Wall Time</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>Before (Baseline)</b> · S1 Mix9s</td>
+        <td>1024</td>
+        <td><code>graph=1, fused=0</code></td>
+        <td><code>default</code></td>
+        <td>24.68</td>
+        <td class="bad">25,277</td>
+        <td>1.00×</td>
+        <td>2.16 h (192k)</td>
+      </tr>
+      <tr>
+        <td>S1 Mix9s · + fused</td>
+        <td>1024</td>
+        <td><code>graph=1, fused=1</code></td>
+        <td><code>default</code></td>
+        <td>25.00</td>
+        <td>25,601</td>
+        <td>1.01×</td>
+        <td>2.13 h (192k)</td>
+      </tr>
+      <tr>
+        <td>S1 Mix9s · + <code>reduce-overhead</code></td>
+        <td>1024</td>
+        <td><code>graph=1, fused=0</code></td>
+        <td><code>reduce-overhead</code></td>
+        <td>42.04</td>
+        <td class="warn">43,053</td>
+        <td class="warn">1.70×</td>
+        <td>1.27 h (192k)</td>
+      </tr>
+      <tr>
+        <td>S1 Mix9s · BS=4096 table</td>
+        <td>4096</td>
+        <td><code>graph=0, fused=0</code></td>
+        <td><code>default</code></td>
+        <td>13.79</td>
+        <td>56,480</td>
+        <td>2.23×</td>
+        <td>58.0 min (48k)</td>
+      </tr>
+      <tr>
+        <td>S1 Mix9s · BS=4096 fused</td>
+        <td>4096</td>
+        <td><code>graph=0, fused=1</code></td>
+        <td><code>default</code></td>
+        <td>14.91</td>
+        <td>61,074</td>
+        <td>2.42×</td>
+        <td>53.7 min (48k)</td>
+      </tr>
+      <tr>
+        <td>S1 Mix9s · BS=4096 table + <code>reduce-overhead</code></td>
+        <td>4096</td>
+        <td><code>graph=0, fused=0</code></td>
+        <td><code>reduce-overhead</code></td>
+        <td>17.92</td>
+        <td class="pass">73,410</td>
+        <td class="pass">2.90×</td>
+        <td class="pass">44.6 min (48k)</td>
+      </tr>
+      <tr>
+        <td><b>After (Recommended)</b> · S1 Mix9s</td>
+        <td><b>4096</b></td>
+        <td><code>graph=0, fused=1</code></td>
+        <td><code>reduce-overhead</code></td>
+        <td><b>19.30</b></td>
+        <td class="pass">79,073</td>
+        <td class="pass">3.13×</td>
+        <td class="pass">41.4 min (48k)</td>
+      </tr>
+      <tr>
+        <td>S2 Mix9sVQ (KeOps, 65536 codebook)</td>
+        <td>4096</td>
+        <td><code>graph=0, fused=0</code></td>
+        <td><code>default</code></td>
+        <td>8.13</td>
+        <td>33,288</td>
+        <td>—</td>
+        <td>28.7 min (14k)</td>
+      </tr>
+      <tr>
+        <td><b>After (Recommended)</b> · S2 Mix9sVQ</td>
+        <td><b>4096</b></td>
+        <td><code>graph=0, fused=1</code></td>
+        <td><code>reduce-overhead</code></td>
+        <td><b>8.89</b></td>
+        <td class="pass">36,403</td>
+        <td class="pass">1.09× (vs S2 def)</td>
+        <td class="pass">26.2 min (14k)</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>2. <code>nsys</code> Steady-State Bubble Breakdown (Before vs After)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Trace Window (under <code>nsys</code>)</th>
+        <th>Samples/Step</th>
+        <th>GPU Active %</th>
+        <th>GPU Bubble %</th>
+        <th><code>cuLaunchKernel</code> / step</th>
+        <th><code>cudaLaunchKernel</code> / step</th>
+        <th><code>cudaGraphLaunch</code> / step</th>
+        <th><code>cudaStreamSync</code> / step</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>Before</b> · <code>BS=1024, graph=1, default</code> (3.0s, 57 steps)</td>
+        <td>1,024</td>
+        <td class="bad">17.7% (9.32 ms)</td>
+        <td class="bad">82.3% (43.31 ms)</td>
+        <td class="bad">384.0</td>
+        <td>171.5</td>
+        <td>4.0</td>
+        <td>4.0</td>
+      </tr>
+      <tr>
+        <td><b>After</b> · <code>BS=4096, fused=1, reduce-overhead</code> (2.0s, 33 steps)</td>
+        <td><b>4,096</b></td>
+        <td class="pass">26.8% (16.3 ms)</td>
+        <td>73.2% (44.3 ms)</td>
+        <td class="pass">89.9 (4.3× ↓)</td>
+        <td>381.2</td>
+        <td class="pass">8.0</td>
+        <td class="pass">2.0 (2× ↓)</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>3. Interactive Perfetto GPU Timeline (W/S Zoom · A/D Pan)</h2>
+  <div class="bar">
+    <button id="btn-combined" class="active" onclick="selectTrace('combined')">合并对比 (PID 1-2 Before · PID 3-4 After, 324 KB)</button>
+    <button id="btn-before" onclick="selectTrace('before')">Before: BS=1024 graph+default (199 KB)</button>
+    <button id="btn-after" onclick="selectTrace('after')">After: BS=4096 fused+reduce-overhead (135 KB)</button>
+    <a id="dl-link" class="dl-link" href="./assets/traces/combined_before_vs_after.json.gz" download>下载当前 .json.gz</a>
+  </div>
+  <div class="pf-box">
+    <div class="pf-status">
+      <span id="pf-status">正在初始化 Perfetto UI…</span>
+      <span class="muted">提示：展开 GPU Stream 轨道可直观看到 10–100 µs 密集发射空泡与 5 ms 同步空洞</span>
+    </div>
+    <iframe id="pf-frame" src="https://ui.perfetto.dev/#!/?mode=embedded" allow="usb"></iframe>
+  </div>
+</div>
+
+<script>
+const PF_ORIGIN = "https://ui.perfetto.dev";
+const TRACES = {
+  combined: {
+    file: "./assets/traces/combined_before_vs_after.json.gz",
+    fname: "combined_before_vs_after.json.gz",
+    title: "Momoku Mix9s RTX 5090 · Before (PID 1-2) vs After (PID 3-4)",
+    desc: "合并对比（400 ms 时钟对齐：PID 1/2 = Before BS=1024 graph+default，PID 3/4 = After BS=4096 fused+reduce-overhead）"
+  },
+  before: {
+    file: "./assets/traces/before_b1024_graph_default.json.gz",
+    fname: "before_b1024_graph_default.json.gz",
+    title: "Momoku Mix9s RTX 5090 · Before BS=1024 graph+default",
+    desc: "Before: BS=1024 graph+default（400 ms，GPU Active 18.6%，Bubble 81.4%）"
+  },
+  after: {
+    file: "./assets/traces/after_b4096_fused_ro.json.gz",
+    fname: "after_b4096_fused_ro.json.gz",
+    title: "Momoku Mix9s RTX 5090 · After BS=4096 fused+reduce-overhead",
+    desc: "After: BS=4096 fused+reduce-overhead（400 ms，79,073 samples/s，3.13× 提速）"
+  }
+};
+
+let curKey = "combined";
+let pfReady = false;
+let lastLoaded = null;
+let pingTimer = null;
+
+async function pushTrace() {
+  const info = TRACES[curKey];
+  const st = document.getElementById("pf-status");
+  document.getElementById("dl-link").href = info.file;
+  if (!pfReady) { st.textContent = "正在等待 Perfetto UI 握手…"; return; }
+  if (lastLoaded === curKey) return;
+  st.textContent = `正在载入 ${info.fname}…`;
+  try {
+    const resp = await fetch(info.file);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const buf = await resp.arrayBuffer();
+    document.getElementById("pf-frame").contentWindow.postMessage({
+      perfetto: {
+        buffer: buf,
+        title: info.title,
+        fileName: info.fname,
+        keepApiOpen: true,
+      }
+    }, PF_ORIGIN, [buf]);
+    lastLoaded = curKey;
+    st.textContent = info.desc;
+  } catch (e) {
+    st.textContent = `载入失败：${e.message}`;
+  }
+}
+
+window.selectTrace = function(key) {
+  curKey = key;
+  for (const k of Object.keys(TRACES)) {
+    document.getElementById("btn-" + k).classList.toggle("active", k === key);
+  }
+  pushTrace();
+};
+
+pingTimer = setInterval(() => {
+  if (pfReady) { clearInterval(pingTimer); pingTimer = null; return; }
+  try { document.getElementById("pf-frame").contentWindow.postMessage("PING", PF_ORIGIN); } catch (_) {}
+}, 200);
+
+window.addEventListener("message", ev => {
+  if (ev.origin === PF_ORIGIN && ev.data === "PONG" && !pfReady) {
+    pfReady = true;
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    pushTrace();
+  }
+});
+</script>
+</body>
+</html>
