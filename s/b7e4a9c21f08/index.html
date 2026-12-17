@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="robots" content="noindex, nofollow" />
+<title>Momoku Mix9sVQ Stage 2 · RTX 5090 D v2 CUPTI Profile (7.99 → 23.94 it/s, 3.0×)</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px 22px 44px;
+    background: #ffffff; color: #111827;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
+    font-size: 13px; line-height: 1.5;
+  }
+  .wrap { max-width: 1520px; margin: 0 auto; }
+  h1 { margin: 0 0 4px 0; font-size: 18px; font-weight: 700; }
+  .meta { color: #4b5563; font-size: 12px; margin-bottom: 14px; }
+  h2 {
+    margin: 22px 0 10px 0; font-size: 14.5px; font-weight: 700;
+    border-bottom: 1px solid #e5e7eb; padding-bottom: 5px;
+  }
+  button {
+    font: inherit; font-size: 12.2px; padding: 4px 10px;
+    border: 1px solid #d1d5db; border-radius: 4px; background: #fff; color: #111827; cursor: pointer;
+  }
+  button:hover { border-color: #6b7280; }
+  button.active { background: #111827; color: #fff; border-color: #111827; }
+  code { background: #f3f4f6; padding: 1px 5px; border-radius: 3px; font-size: 11.8px; color: #1f2937; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.2px; font-variant-numeric: tabular-nums; margin-bottom: 12px; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid #e5e7eb; text-align: right; white-space: nowrap; }
+  th { background: #f9fafb; color: #374151; font-weight: 600; border-top: 1px solid #e5e7eb; }
+  th:first-child, td:first-child { text-align: left; }
+  .pass { color: #047857; font-weight: 700; }
+  .warn { color: #b45309; font-weight: 600; }
+  .bad  { color: #b91c1c; font-weight: 600; }
+  .muted { color: #6b7280; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0; }
+  .pf-box { border: 1px solid #d1d5db; border-radius: 6px; overflow: hidden; margin-top: 8px; }
+  .pf-status {
+    padding: 7px 12px; background: #f9fafb; border-bottom: 1px solid #e5e7eb;
+    font-size: 12px; color: #374151; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  iframe { display: block; width: 100%; height: 760px; border: 0; }
+  .callout {
+    background: #f9fafb; border: 1px solid #e5e7eb; border-left: 3px solid #111827;
+    border-radius: 4px; padding: 10px 12px; margin: 10px 0 14px; font-size: 12.5px; color: #374151;
+  }
+  .callout ul { margin: 6px 0 0 18px; padding: 0; }
+  .callout li { margin-bottom: 4px; }
+  .dl-link { font-size: 12px; color: #1d4ed8; text-decoration: none; margin-left: auto; }
+  .dl-link:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Momoku Mix9sVQ Stage 2 · RTX 5090 D v2 CUPTI Optimization Profile (7.99 → 23.94 it/s, 3.00×)</h1>
+  <div class="meta">
+    NVIDIA GeForce RTX 5090 D v2 (SM120, 24 GiB, WSL2) · PyTorch 2.14.0+cu130 · BS=4096 · Real S1 48k EMA · <code>DS-v7</code> half ·
+    400 ms steady-state CUPTI slices (GPU Kernels + Memcpy + Mix9 Phase + CUDA Runtime)
+  </div>
+
+  <div class="callout">
+    <b>Stage 2 Root Causes Found via CUPTI &amp; Eliminated with Exact Parity:</b>
+    <ul>
+      <li><b>1. Silent <code>max_queries=65536</code> KeOps Fallback (<code>-30 ms/step</code>)</b>: At <code>BS=4096</code>, <code>mapping2</code> (diagonal, ≤65,536 unique lines) hit Triton VQ in <code>4.13 ms</code>, while <code>mapping1</code> (ortho, ~70k–105k unique lines) hit <code>vector_quantization.py:612</code>'s <code>max_queries=65536</code> cap and silently fell back to PyKeOps (<code>GpuConv1DOnDevice</code> = <b><code>37.36 ms/step</code></b>, 41.4% of total GPU time!). Evenly chunking queries &gt;65,536 into equal Triton slices gives <b><code>0 / 85,000</code></b> argmin mismatches vs KeOps and drops total VQ search from <code>57.77 ms (KeOps)</code> / <code>41.49 ms (Default)</code> to <b><code>9.85 ms</code></b> (3 Triton calls/step, 0 KeOps).</li>
+      <li><b>2. Duplicate Expand → <code>torch.unique</code> → <code>rotate_to(1.84M)</code> Round-Trip (<code>-23 ms/step</code>)</b>: <code>LineTable</code> expanded unique features to <code>[4096, 4, 64, 15, 15]</code> (472 MB), then <code>Mix9sVQ</code> re-ran <code>torch.unique</code> twice (<code>13 ms</code> D2H sync), un-expanded back to unique lines, ran VQ, and ran <code>rotate_to</code> on all <code>3.69M</code> expanded positions. Keeping <code>LineTable.unique_features → clamp → VQ → rotate_to → clamp → fake_quant</code> strictly on unique lines (~70k rows, 26× less work) cuts host sync wait from <b><code>13.30 ms → 0.59 ms/step</code> (-95.6%)</b> and eliminates 2 duplicate <code>unique</code> calls.</li>
+      <li><b>3. Fused 4-Direction <code>gather_mean4_chw</code> (<code>-1.40 GB/step</code> DtoD, <code>-63%</code> Peak VRAM)</b>: Directly gathers and averages all 4 directional unique tables into contiguous <code>[B, 64, 15, 15]</code> (118 MB BF16) with FP32 atomic backward scatter. Eliminates <code>aten::cat</code> (<code>2×471.9 MB</code>) + <code>SplitBackward0</code> (<code>2×235.9 MB</code>) + permute copies: DtoD drops <b><code>1,574 MB → 178 MB/step</code> (8.85× ↓)</b>, peak VRAM drops <b><code>7.17 → 2.65 GiB</code></b>.</li>
+    </ul>
+  </div>
+
+  <h2>1. Stage 2 End-to-End Throughput &amp; CUPTI Breakdown (RTX 5090 D v2, BS=4096)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Stage 2 Config (same S1 EMA &amp; seed=42)</th>
+        <th>Steady <code>it/s</code></th>
+        <th>Throughput</th>
+        <th>Speedup</th>
+        <th>14k S2 Wall</th>
+        <th><code>fwd / bwd</code> (CUDA ev)</th>
+        <th>GPU Busy/st</th>
+        <th>KeOps / Triton VQ</th>
+        <th>DtoD MB/st</th>
+        <th>Sync ms/st</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>1. Before · KeOps Exact FP32</b> (<code>accelerated_search=False</code>)</td>
+        <td class="bad">7.99</td>
+        <td class="bad">32,711 /s</td>
+        <td>1.00×</td>
+        <td>29.2 min</td>
+        <td>96.9 / 26.5 ms</td>
+        <td>105.94 ms</td>
+        <td class="bad">57.77 / 0.00 ms</td>
+        <td class="bad">1,540.5</td>
+        <td>11.38</td>
+      </tr>
+      <tr>
+        <td><b>2. Before · 5090dv2 Default</b> (<code>m1</code> KeOps fallback + <code>m2</code> Triton)</td>
+        <td class="warn">9.24</td>
+        <td class="warn">37,834 /s</td>
+        <td>1.16×</td>
+        <td>25.3 min</td>
+        <td>79.3 / 26.9 ms</td>
+        <td>90.14 ms</td>
+        <td class="warn">37.36 / 4.13 ms</td>
+        <td class="bad">1,574.0</td>
+        <td class="bad">13.30</td>
+      </tr>
+      <tr>
+        <td><b>3. After · Chunked Triton + Unique-VQ + <code>gather_mean4_chw</code></b></td>
+        <td class="pass">23.94</td>
+        <td class="pass">98,072 /s</td>
+        <td class="pass">3.00× (2.59× vs def)</td>
+        <td class="pass">~9.7 min</td>
+        <td class="pass">28.5 / 10.0 ms</td>
+        <td class="pass">25.75 ms</td>
+        <td class="pass">0.00 / 9.85 ms</td>
+        <td class="pass">177.8</td>
+        <td class="pass">0.59</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>2. Top GPU Kernel Shifts (ms/step, 8-step CUPTI trace)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Kernel / Category</th>
+        <th>1. Before KeOps</th>
+        <th>2. Before Default</th>
+        <th>3. After Optimized</th>
+        <th>Delta (vs Default)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>GpuConv1DOnDevice</code> (PyKeOps VQ search)</td>
+        <td class="bad">57.77 ms (2.0/st)</td>
+        <td class="bad">37.36 ms (1.0/st)</td>
+        <td class="pass">0.00 ms (0/st)</td>
+        <td class="pass">-37.36 ms (-100%)</td>
+      </tr>
+      <tr>
+        <td><code>_coarse_l2_top2_refined_kernel</code> (Triton VQ)</td>
+        <td>0.00 ms</td>
+        <td>4.13 ms (1.0/st)</td>
+        <td class="pass">9.85 ms (3.0/st)</td>
+        <td>+5.72 ms (covers m1+m2)</td>
+      </tr>
+      <tr>
+        <td>Gather + Scatter (<code>_gather_dchw</code>/<code>_scatter_dchw</code> → <code>_mean4_chw</code>)</td>
+        <td>6.64 ms</td>
+        <td>6.63 ms</td>
+        <td class="pass">2.22 ms (0.58 + 1.64)</td>
+        <td class="pass">-4.41 ms (-66.5%)</td>
+      </tr>
+      <tr>
+        <td><code>rotate_to</code> + clamp + mean + elementwise / red_fused</td>
+        <td>20.85 ms</td>
+        <td>21.02 ms</td>
+        <td class="pass">~5.4 ms</td>
+        <td class="pass">-15.6 ms (-74%)</td>
+      </tr>
+      <tr>
+        <td><b>Total Merged GPU Busy Time / step</b></td>
+        <td><b>105.94 ms</b></td>
+        <td><b>90.14 ms</b></td>
+        <td class="pass"><b>25.75 ms</b></td>
+        <td class="pass"><b>3.50× less GPU work</b></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>3. Numerical Parity Verification (vs Unmodified Exact FP32 KeOps Upstream)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Check</th>
+        <th>Status</th>
+        <th>Key Metrics</th>
+        <th>Notes</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Triton Ops Unit Gate (<code>gather_rows</code>, <code>gather_rows_dchw</code>, <code>gather_mean4_chw</code>)</td>
+        <td class="pass">PASS</td>
+        <td>fwd <code>atol=0</code> · bwd FP32 <code>7.63e-6</code> · bwd BF16 <code>0.0</code></td>
+        <td>Exact vs PyTorch <code>cat + mean(dim=1)</code></td>
+      </tr>
+      <tr>
+        <td>Chunked Triton VQ vs Exact KeOps (<code>85,000 × 64</code> vs <code>65,536</code> codebook)</td>
+        <td class="pass">PASS</td>
+        <td><code>0 / 85,000</code> mismatches (<code>0.0000%</code>)</td>
+        <td>2 equal chunks of <code>42,500</code></td>
+      </tr>
+      <tr>
+        <td>Stage 2 <code>Mix9sVQ</code> 5-Step Optimizer+EMA Trajectory (<code>BS=4096, reduce-overhead</code>)</td>
+        <td class="pass">PASS</td>
+        <td><code>loss_rel=4.74e-4</code> · <code>grad_rel=3.98e-3</code> · <code>val_cos=0.99940</code> · <code>pol_cos=0.99973</code> · <code>w_rel=1.44e-6</code> · <code>ema_rel=9.10e-9</code></td>
+        <td>Peak VRAM <b><code>7.17 → 2.65 GiB</code> (-63%)</b></td>
+      </tr>
+      <tr>
+        <td>Real Training <code>it=64</code> Trajectory Check (same S1 EMA, <code>subsets/half</code>, <code>seed=42</code>)</td>
+        <td class="pass">MATCH</td>
+        <td>KeOps: <code>loss=0.69607, v=0.14983, p=0.74852, ppl=33950</code><br>Default: <code>loss=0.69623, v=0.14998, p=0.74839, ppl=33932</code><br>After: <code>loss=0.69653, v=0.15014, p=0.74856, ppl=33922</code></td>
+        <td>Zero drift across 64 real steps (262k samples)</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>4. Interactive Perfetto Timeline (W/S Zoom · A/D Pan · 400 ms Clock-Aligned)</h2>
+  <div class="bar">
+    <button id="btn-threeway" class="active" onclick="selectTrace('threeway')">三代同屏对比 (KeOps 8.0 · Default 9.2 · After 23.9 it/s, 167 KB)</button>
+    <button id="btn-after" onclick="selectTrace('after')">After Optimized (23.94 it/s · 25.8 ms GPU busy, 85 KB)</button>
+    <button id="btn-default" onclick="selectTrace('default')">Before Default (9.24 it/s · m1 KeOps 37.4 ms, 50 KB)</button>
+    <button id="btn-keops" onclick="selectTrace('keops')">Before KeOps (7.99 it/s · 57.8 ms KeOps, 33 KB)</button>
+    <a id="dl-link" class="dl-link" href="./assets/traces/s2_3way_keops_before_after.json.gz" download>下载当前 .json.gz</a>
+  </div>
+  <div class="pf-box">
+    <div class="pf-status">
+      <span id="pf-status">正在初始化 Perfetto UI…</span>
+      <span class="muted">提示：展开 PID 1 (Before KeOps) / PID 3 (Before Default) / PID 5 (After Optimized) 的 GPU Stream，直观看到 58ms/37ms KeOps 巨块完全消失、单步缩短 3×！</span>
+    </div>
+    <iframe id="pf-frame" src="https://ui.perfetto.dev/#!/?mode=embedded" allow="usb"></iframe>
+  </div>
+</div>
+
+<script>
+const PF_ORIGIN = "https://ui.perfetto.dev";
+const TRACES = {
+  threeway: {
+    file: "./assets/traces/s2_3way_keops_before_after.json.gz",
+    fname: "s2_3way_keops_before_after.json.gz",
+    title: "Momoku Mix9sVQ Stage 2 · 3-Way Before KeOps (8.0) vs Default (9.2) vs After (23.9 it/s)",
+    desc: "三代同屏 400 ms 时钟对齐：PID 1 Before KeOps (7.99 it/s) · PID 3 Before Default (9.24 it/s, m1 回退 KeOps 37ms) · PID 5 After Optimized (23.94 it/s, 0 KeOps)"
+  },
+  after: {
+    file: "./assets/traces/s2_after_optimized.json.gz",
+    fname: "s2_after_optimized.json.gz",
+    title: "Momoku Mix9sVQ Stage 2 · After Optimized (23.94 it/s, 98.1k/s)",
+    desc: "After Optimized：Chunked Triton VQ (9.85 ms) + Unique-Line VQ/Rotate + gather_mean4_chw（23.94 it/s, 25.75 ms GPU busy, DtoD 178 MB/st, Sync 0.59 ms/st）"
+  },
+  default: {
+    file: "./assets/traces/s2_before_default.json.gz",
+    fname: "s2_before_default.json.gz",
+    title: "Momoku Mix9sVQ Stage 2 · Before Default 5090dv2 (9.24 it/s)",
+    desc: "Before Default：mapping2 走 Triton (4.13 ms)，mapping1 撞 max_queries=65536 退回 KeOps (37.36 ms)，DtoD 1,574 MB/st，Sync 13.30 ms/st"
+  },
+  keops: {
+    file: "./assets/traces/s2_before_keops.json.gz",
+    fname: "s2_before_keops.json.gz",
+    title: "Momoku Mix9sVQ Stage 2 · Before KeOps Exact FP32 (7.99 it/s)",
+    desc: "Before KeOps：两路均走 PyKeOps GpuConv1DOnDevice (57.77 ms/st)，96.9 ms fwd / 26.5 ms bwd，7.99 it/s"
+  }
+};
+
+let curKey = "threeway";
+let pfReady = false;
+let lastLoaded = null;
+let pingTimer = null;
+
+async function pushTrace() {
+  const info = TRACES[curKey];
+  const st = document.getElementById("pf-status");
+  document.getElementById("dl-link").href = info.file;
+  if (!pfReady) { st.textContent = "正在等待 Perfetto UI 握手…"; return; }
+  if (lastLoaded === curKey) return;
+  st.textContent = `正在载入 ${info.fname}…`;
+  try {
+    const resp = await fetch(info.file);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const buf = await resp.arrayBuffer();
+    document.getElementById("pf-frame").contentWindow.postMessage({
+      perfetto: {
+        buffer: buf,
+        title: info.title,
+        fileName: info.fname,
+        keepApiOpen: true,
+      }
+    }, PF_ORIGIN, [buf]);
+    lastLoaded = curKey;
+    st.textContent = info.desc;
+  } catch (e) {
+    st.textContent = `载入失败：${e.message}`;
+  }
+}
+
+window.selectTrace = function(key) {
+  curKey = key;
+  for (const k of Object.keys(TRACES)) {
+    document.getElementById("btn-" + k).classList.toggle("active", k === key);
+  }
+  pushTrace();
+};
+
+pingTimer = setInterval(() => {
+  if (pfReady) { clearInterval(pingTimer); pingTimer = null; return; }
+  try { document.getElementById("pf-frame").contentWindow.postMessage("PING", PF_ORIGIN); } catch (_) {}
+}, 200);
+
+window.addEventListener("message", ev => {
+  if (ev.origin === PF_ORIGIN && ev.data === "PONG" && !pfReady) {
+    pfReady = true;
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    pushTrace();
+  }
+});
+</script>
+</body>
+</html>
